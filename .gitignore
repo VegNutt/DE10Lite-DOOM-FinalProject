@@ -9,3 +9,10 @@ transcript
 *.wlf
 # 遊戲資料
 *.wad
+# 建置產物（LiteX、Verilator、韌體）
+build/
+obj_dir/
+*.vcd
+*.fst
+__pycache__/
+.venv*/
