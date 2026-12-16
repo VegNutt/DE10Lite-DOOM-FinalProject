@@ -1,0 +1,8 @@
+Icarus Verilog 11.0, compiled with -g2001
+
+ok   reset flags
+ok   full flag
+ok   full write was rejected
+ok   empty flag
+ok   order survives pointer wrap
+PASS tb_async_fifo
