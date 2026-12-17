@@ -16,79 +16,79 @@ from soc import (CPU_TYPE, CPU_VARIANT, SDRAM_MODULE, SYS_CLK_FREQ, VIDEO_FORMAT
 
 
 def run_sim(args):
-    mm = load_memmap()
+    memmap = load_memmap()
     sim_clk = SYS_CLK_FREQ
     out_dir = None
-    rest = []
-    it = iter(args)
-    for a in it:
+    passthrough_args = []
+    remaining_args = iter(args)
+    for a in remaining_args:
         if a == "--sim-clk-freq":
-            sim_clk = float(next(it))
+            sim_clk = float(next(remaining_args))
         elif a == "--ram-init":  # litex_sim forbids --ram-init with SDRAM: map to --sdram-init
-            rest += ["--sdram-init", next(it)]
+            passthrough_args += ["--sdram-init", next(remaining_args)]
         else:
-            rest.append(a)
-    if "--output-dir" in rest:
-        out_dir = rest[rest.index("--output-dir") + 1]
+            passthrough_args.append(a)
+    if "--output-dir" in passthrough_args:
+        out_dir = passthrough_args[passthrough_args.index("--output-dir") + 1]
 
-    import litex.tools.litex_sim as ls
+    import litex.tools.litex_sim as litex_sim
     from types import SimpleNamespace
 
     # 1) sys_clk_freq: litex_sim hard-codes 1 MHz; use the real 50 MHz so that SDRAM/timer/uptime
     #    and DOOM timing match the board.
-    orig_core = ls.SoCCore
+    orig_core = litex_sim.SoCCore
 
     def core_init(self, platform, clk_freq=None, **kw):
         return orig_core.__init__(self, platform, clk_freq=int(sim_clk), **kw)
 
-    ls.SoCCore = SimpleNamespace(__init__=core_init)
+    litex_sim.SoCCore = SimpleNamespace(__init__=core_init)
 
-    orig_clocker = ls.SimConfig.add_clocker
+    orig_clocker = litex_sim.SimConfig.add_clocker
 
     def add_clocker(self, name, freq_hz=None, **kw):
         return orig_clocker(self, name, freq_hz=int(sim_clk), **kw)
 
-    ls.SimConfig.add_clocker = add_clocker
+    litex_sim.SimConfig.add_clocker = add_clocker
 
-    orig_add_module = ls.SimConfig.add_module
+    orig_add_module = litex_sim.SimConfig.add_module
 
     def add_module(self, name, *a, **kw):
         if name == "sim_perf" and kw.get("args"):
             kw["args"]["freq_hz"] = int(sim_clk)
         return orig_add_module(self, name, *a, **kw)
 
-    ls.SimConfig.add_module = add_module
+    litex_sim.SimConfig.add_module = add_module
 
     # 2) Framebuffer: RGB565 at fb_base (litex_sim default is rgb888 at the end of main RAM).
-    orig_fb = ls.SimSoC.add_video_framebuffer
+    orig_fb = litex_sim.SimSoC.add_video_framebuffer
 
     def add_fb(self, **kw):
-        kw.update(format=VIDEO_FORMAT, base=mm["fb_base"])
+        kw.update(format=VIDEO_FORMAT, base=memmap["fb_base"])
         return orig_fb(self, **kw)
 
-    ls.SimSoC.add_video_framebuffer = add_fb
+    litex_sim.SimSoC.add_video_framebuffer = add_fb
 
     # 3) After generation, write csr addresses back to memmap.json (once per build).
-    orig_build = ls.Builder.build
+    orig_build = litex_sim.Builder.build
 
     def build(self, *a, **kw):
-        cb = kw.get("pre_run_callback")
+        user_callback = kw.get("pre_run_callback")
 
         def pre_run(vns):
-            for cand in (os.path.join(self.generated_dir, "csr.json"),
+            for csr_json_path in (os.path.join(self.generated_dir, "csr.json"),
                          os.path.join(self.output_dir, "csr.json")):
-                if os.path.exists(cand):
-                    sync_memmap(cand)
+                if os.path.exists(csr_json_path):
+                    sync_memmap(csr_json_path)
                     break
             else:
                 print("[soc] WARNING: csr.json not found for memmap sync")
-            if cb:
-                cb(vns)
+            if user_callback:
+                user_callback(vns)
 
         kw["pre_run_callback"] = pre_run
         return orig_build(self, *a, **kw)
 
-    ls.Builder.build = build
+    litex_sim.Builder.build = build
 
     defaults = [
         "--cpu-type", CPU_TYPE, "--cpu-variant", CPU_VARIANT,
@@ -96,20 +96,20 @@ def run_sim(args):
         "--timer-uptime", "--with-video-framebuffer", "--video-vsync",
     ]
     # Options given on the command line override defaults of the same name.
-    given = {a for a in rest if a.startswith("--")}
-    dflt = []
+    given = {a for a in passthrough_args if a.startswith("--")}
+    default_args = []
     i = 0
     while i < len(defaults):
-        opt = defaults[i]
-        val = []
+        option = defaults[i]
+        values = []
         j = i + 1
         while j < len(defaults) and not defaults[j].startswith("--"):
-            val.append(defaults[j])
+            values.append(defaults[j])
             j += 1
-        if opt not in given:
-            dflt += [opt] + val
+        if option not in given:
+            default_args += [option] + values
         i = j
-    sys.argv = [sys.argv[0]] + dflt + rest
+    sys.argv = [sys.argv[0]] + default_args + passthrough_args
     print("[soc] litex_sim args:", " ".join(sys.argv[1:]), " sys_clk=%d" % sim_clk)
-    ls.main()
+    litex_sim.main()
 

@@ -1,12 +1,12 @@
 /* crt0.S - rv32im bare-metal start.  Entry at FW_BASE.
- * Layout: +0x00 jump, +0x10..0x1f mailbox (see de10_fw.h), +0x20 code. */
+ * Layout: +0x00 jump, +0x10..0x1f frame info block (see de10_fw.h), +0x20 code. */
     .section .text.init, "ax"
     .globl _start
 _start:
     j 1f
     .balign 16
-    .globl fw_mailbox
-fw_mailbox:
+    .globl fw_frame_info
+fw_frame_info:
     .space 16
 1:
     .option push

@@ -2,14 +2,14 @@
 #include <string.h>
 #include "de10_video.h"
 
-void de10_palette_from_doom(const void *doom_colors, uint8_t pal_rgb[768])
+void de10_palette_from_doom(const void *doom_colors, uint8_t palette_rgb[768])
 {
-    const uint8_t *c = (const uint8_t *)doom_colors;   /* B,G,R,A per entry (little endian) */
+    const uint8_t *doom_bytes = (const uint8_t *)doom_colors;   /* B,G,R,A per entry (little endian) */
     int i;
     for (i = 0; i < 256; i++) {
-        pal_rgb[i * 3 + 0] = c[i * 4 + 2];
-        pal_rgb[i * 3 + 1] = c[i * 4 + 1];
-        pal_rgb[i * 3 + 2] = c[i * 4 + 0];
+        palette_rgb[i * 3 + 0] = doom_bytes[i * 4 + 2];
+        palette_rgb[i * 3 + 1] = doom_bytes[i * 4 + 1];
+        palette_rgb[i * 3 + 2] = doom_bytes[i * 4 + 0];
     }
 }
 
@@ -22,26 +22,26 @@ uint16_t de10_rgb565_from_rgb8(uint8_t r, uint8_t g, uint8_t b)
     return (uint16_t)((r5 << 11) | (g6 << 5) | b5);
 }
 
-void de10_video_render(const uint8_t *idx, const uint8_t pal_rgb[768], uint16_t *fb)
+void de10_video_render(const uint8_t *index_frame, const uint8_t palette_rgb[768], uint16_t *screen)
 {
-    uint16_t lut[256];
+    uint16_t rgb565_palette[256];
     int i, x, y;
 
     for (i = 0; i < 256; i++)
-        lut[i] = de10_rgb565_from_rgb8(pal_rgb[i * 3], pal_rgb[i * 3 + 1], pal_rgb[i * 3 + 2]);
+        rgb565_palette[i] = de10_rgb565_from_rgb8(palette_rgb[i * 3], palette_rgb[i * 3 + 1], palette_rgb[i * 3 + 2]);
 
-    memset(fb, 0, (size_t)DE10_FB_W * DE10_FB_YOFF * sizeof(uint16_t));
-    memset(fb + (size_t)DE10_FB_W * (DE10_FB_YOFF + 2 * DE10_SRC_H), 0,
-           (size_t)DE10_FB_W * DE10_FB_YOFF * sizeof(uint16_t));
+    memset(screen, 0, (size_t)DE10_SCREEN_WIDTH * DE10_SCREEN_TOP_BORDER * sizeof(uint16_t));
+    memset(screen + (size_t)DE10_SCREEN_WIDTH * (DE10_SCREEN_TOP_BORDER + 2 * DE10_SOURCE_HEIGHT), 0,
+           (size_t)DE10_SCREEN_WIDTH * DE10_SCREEN_TOP_BORDER * sizeof(uint16_t));
 
-    for (y = 0; y < DE10_SRC_H; y++) {
-        uint16_t *row0 = fb + (size_t)DE10_FB_W * (DE10_FB_YOFF + 2 * y);
-        uint16_t *row1 = row0 + DE10_FB_W;
-        const uint8_t *src = idx + (size_t)DE10_SRC_W * y;
-        for (x = 0; x < DE10_SRC_W; x++) {
-            uint16_t p = lut[src[x]];
-            row0[2 * x] = row0[2 * x + 1] = p;
+    for (y = 0; y < DE10_SOURCE_HEIGHT; y++) {
+        uint16_t *upper_row = screen + (size_t)DE10_SCREEN_WIDTH * (DE10_SCREEN_TOP_BORDER + 2 * y);
+        uint16_t *lower_row = upper_row + DE10_SCREEN_WIDTH;
+        const uint8_t *source_row = index_frame + (size_t)DE10_SOURCE_WIDTH * y;
+        for (x = 0; x < DE10_SOURCE_WIDTH; x++) {
+            uint16_t pixel = rgb565_palette[source_row[x]];
+            upper_row[2 * x] = upper_row[2 * x + 1] = pixel;
         }
-        memcpy(row1, row0, (size_t)DE10_FB_W * sizeof(uint16_t));
+        memcpy(lower_row, upper_row, (size_t)DE10_SCREEN_WIDTH * sizeof(uint16_t));
     }
 }
