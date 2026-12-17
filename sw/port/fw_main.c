@@ -25,31 +25,31 @@
 
 extern int gametic;
 
-static uint32_t g_frame;               /* DG_DrawFrame calls completed */
-static de10_clock_t g_clock;           /* shared deterministic clock formula */
-static uint32_t g_stall;               /* consecutive sleeps without a frame (hang guard) */
-static uint8_t  g_pal[768];
+static uint32_t g_frames_drawn;               /* DG_DrawFrame calls completed */
+static de10_clock_t g_fixed_clock;           /* shared deterministic clock formula */
+static uint32_t g_sleeps_without_frame;               /* consecutive sleeps without a frame (hang guard) */
+static uint8_t  g_palette[768];
 
-#define MAILBOX ((volatile uint32_t *)(uintptr_t)DE10_FW_MAILBOX_ADDR)
+#define FRAME_INFO ((volatile uint32_t *)(uintptr_t)DE10_FW_FRAME_INFO_ADDR)
 
 /* ---- timing ---------------------------------------------------------------------- */
 
-static uint64_t uptime_cycles(void) __attribute__((unused));
-static uint64_t uptime_cycles(void)
+static uint64_t read_uptime_cycles(void) __attribute__((unused));
+static uint64_t read_uptime_cycles(void)
 {
-    uint32_t hi, lo;
+    uint32_t high_word, low_word;
     REG32(CSR_TIMER0_UPTIME_LATCH) = 1;
-    hi = REG32(CSR_TIMER0_UPTIME_CYCLES_HI);
-    lo = REG32(CSR_TIMER0_UPTIME_CYCLES_LO);
-    return ((uint64_t)hi << 32) | lo;
+    high_word = REG32(CSR_TIMER0_UPTIME_CYCLES_HI);
+    low_word = REG32(CSR_TIMER0_UPTIME_CYCLES_LO);
+    return ((uint64_t)high_word << 32) | low_word;
 }
 
 uint32_t DG_GetTicksMs(void)
 {
 #if defined(DE10_DETERMINISTIC) && DE10_DETERMINISTIC
-    return de10_clock_ms(&g_clock);
+    return de10_clock_ms(&g_fixed_clock);
 #else
-    return (uint32_t)(uptime_cycles() / (DE10_SYS_CLK_HZ / 1000u));
+    return (uint32_t)(read_uptime_cycles() / (DE10_SYS_CLK_HZ / 1000u));
 #endif
 }
 
@@ -57,15 +57,15 @@ void DG_SleepMs(uint32_t ms)
 {
 #if defined(DE10_DETERMINISTIC) && DE10_DETERMINISTIC
     (void)ms;
-    de10_clock_on_sleep(&g_clock);
-    if (++g_stall > 1000000u) {
+    de10_clock_on_sleep(&g_fixed_clock);
+    if (++g_sleeps_without_frame > 1000000u) {
         printf("fw_main: deterministic clock stalled\n");
         fflush(stdout);
         de10_fw_exit(2);
     }
 #else
-    uint64_t end = uptime_cycles() + (uint64_t)ms * (DE10_SYS_CLK_HZ / 1000u);
-    while (uptime_cycles() < end) { }
+    uint64_t end = read_uptime_cycles() + (uint64_t)ms * (DE10_SYS_CLK_HZ / 1000u);
+    while (read_uptime_cycles() < end) { }
 #endif
 }
 
@@ -94,18 +94,18 @@ static void flush_l2_cache(void)
 
 void DG_DrawFrame(void)
 {
-    g_frame++;
-    de10_clock_on_frame(&g_clock);
-    g_stall = 0;
+    g_frames_drawn++;
+    de10_clock_on_frame(&g_fixed_clock);
+    g_sleeps_without_frame = 0;
 
-    de10_palette_from_doom(colors, g_pal);
-    MAILBOX[0] = DE10_FW_MAILBOX_MAGIC;
-    MAILBOX[1] = (uint32_t)(uintptr_t)DG_ScreenBuffer;
-    MAILBOX[2] = (uint32_t)(uintptr_t)g_pal;
-    MAILBOX[3] = (uint32_t)gametic;
-    de10_video_render((const uint8_t *)DG_ScreenBuffer, g_pal, (uint16_t *)(uintptr_t)FB_BASE);
+    de10_palette_from_doom(colors, g_palette);
+    FRAME_INFO[0] = DE10_FW_FRAME_INFO_MAGIC;
+    FRAME_INFO[1] = (uint32_t)(uintptr_t)DG_ScreenBuffer;
+    FRAME_INFO[2] = (uint32_t)(uintptr_t)g_palette;
+    FRAME_INFO[3] = (uint32_t)gametic;
+    de10_video_render((const uint8_t *)DG_ScreenBuffer, g_palette, (uint16_t *)(uintptr_t)FB_BASE);
     flush_l2_cache();                       /* push the write-back L2 out to SDRAM before the marker */
-    REG32(CSR_CTRL_SCRATCH) = g_frame;          /* frame boundary marker */
+    REG32(CSR_CTRL_SCRATCH) = g_frames_drawn;          /* frame boundary marker */
 }
 
 /* ---- timedemo exit ------------------------------------------------------------------ */
@@ -113,26 +113,26 @@ void __real_I_Error(char *error, ...);
 
 void __wrap_I_Error(char *error, ...)
 {
-    char buf[512];
-    va_list ap;
-    va_start(ap, error);
-    vsnprintf(buf, sizeof buf, error, ap);
-    va_end(ap);
-    if (strncmp(buf, "timed ", 6) == 0) {
-        printf("TIMEDEMO RESULT: %s (frames drawn: %u)\n", buf, (unsigned)g_frame);
+    char message[512];
+    va_list args;
+    va_start(args, error);
+    vsnprintf(message, sizeof message, error, args);
+    va_end(args);
+    if (strncmp(message, "timed ", 6) == 0) {
+        printf("TIMEDEMO RESULT: %s (frames drawn: %u)\n", message, (unsigned)g_frames_drawn);
         fflush(stdout);
         de10_fw_exit(0);
     }
-    __real_I_Error("%s", buf);
+    __real_I_Error("%s", message);
 }
 
 void fw_run_init_array(void);
 
 int main(void)
 {
-    static char *dargv[] = { "doom", "-iwad", "doom1.wad" FW_ARGS, NULL };
-    int dargc = (int)(sizeof dargv / sizeof dargv[0]) - 1;
-    doomgeneric_Create(dargc, dargv);
+    static char *doom_argv[] = { "doom", "-iwad", "doom1.wad" FW_ARGS, NULL };
+    int doom_argc = (int)(sizeof doom_argv / sizeof doom_argv[0]) - 1;
+    doomgeneric_Create(doom_argc, doom_argv);
     for (;;) doomgeneric_Tick();
     return 0;
 }

@@ -23,8 +23,8 @@
 
 /* ---- protocol constants (must match sw/fw/de10_fw.h) --------------------------------------- */
 #define EXIT_BASE      0xD0E00000u
-#define MAILBOX_MAGIC  0x4D303144u
-#define MAILBOX_ADDR   (FW_BASE + 0x10u)
+#define FRAME_INFO_MAGIC  0x4D303144u
+#define FRAME_INFO_ADDR   (FW_BASE + 0x10u)
 
 #define RAM_BASE ((uint32_t)MAIN_RAM_BASE)
 #define RAM_SIZE ((uint32_t)MAIN_RAM_SIZE)
@@ -45,30 +45,30 @@
 /* ---- cache model --------------------------------------------------------------------------- */
 typedef struct {
     uint32_t *tag;          /* tag+1 (0 = invalid) */
-    uint32_t nlines, line_shift, idx_mask;
+    uint32_t line_count, line_shift, index_mask;
 } cache_t;
 
-static void cache_init(cache_t *c, uint32_t bytes, uint32_t line)
+static void cache_init(cache_t *cache, uint32_t bytes, uint32_t line)
 {
-    uint32_t s = 0;
-    while ((1u << s) < line) s++;
-    c->line_shift = s;
-    c->nlines = bytes / line;
-    c->idx_mask = c->nlines - 1u;
-    if ((c->nlines & c->idx_mask) != 0 || c->nlines == 0 || (1u << s) != line) {
+    uint32_t shift = 0;
+    while ((1u << shift) < line) shift++;
+    cache->line_shift = shift;
+    cache->line_count = bytes / line;
+    cache->index_mask = cache->line_count - 1u;
+    if ((cache->line_count & cache->index_mask) != 0 || cache->line_count == 0 || (1u << shift) != line) {
         fprintf(stderr, "rv32sim: cache size and line size must be powers of two\n"); exit(1);
     }
-    c->tag = (uint32_t *)calloc(c->nlines, sizeof(uint32_t));
+    cache->tag = (uint32_t *)calloc(cache->line_count, sizeof(uint32_t));
 }
 
 /* returns 1 on miss (and fills the line) */
-static inline int cache_access(cache_t *c, uint32_t addr, int allocate)
+static inline int cache_access(cache_t *cache, uint32_t addr, int allocate)
 {
-    uint32_t line = addr >> c->line_shift;
-    uint32_t idx = line & c->idx_mask;
+    uint32_t line = addr >> cache->line_shift;
+    uint32_t index = line & cache->index_mask;
     uint32_t tag = (line >> 0) + 1u;           /* full line address as tag: simple and exact */
-    if (c->tag[idx] == tag) return 0;
-    if (allocate) c->tag[idx] = tag;
+    if (cache->tag[index] == tag) return 0;
+    if (allocate) cache->tag[index] = tag;
     return 1;
 }
 
@@ -76,14 +76,14 @@ static inline int cache_access(cache_t *c, uint32_t addr, int allocate)
 typedef struct {
     uint32_t frame, gametic;
     uint64_t instr, loads, stores, branches, imiss, dmiss;
-} frame_rec_t;
+} frame_record_t;
 
 static uint8_t *ram;
 static uint32_t x[32];
 static uint32_t pc;
 
-static uint64_t n_instr, n_load, n_store, n_branch, n_taken, n_mul, n_div, n_jump;
-static uint64_t n_imiss, n_dmiss, n_dstore_miss, n_mmio, n_misaligned;
+static uint64_t instruction_count, load_count, store_count, branch_count, taken_branch_count, mul_count, div_count, jump_count;
+static uint64_t imiss_count, dmiss_count, dstore_miss_count, mmio_count, misaligned_count;
 static cache_t icache, dcache;
 static double cpi_base = 1.3;
 static uint32_t cpi_milli = 1300;
@@ -92,33 +92,33 @@ static int store_alloc;
 static uint32_t sys_clk_hz = 50000000u;
 
 static uint32_t scratch = 0x12345678u;
-static uint64_t t0_latched;
+static uint64_t latched_uptime;
 static uint32_t frame_no;
-static frame_rec_t *frames;
-static size_t nframes, capframes;
+static frame_record_t *frames;
+static size_t frame_count, frame_capacity;
 static uint64_t last_instr, last_load, last_store, last_branch, last_imiss, last_dmiss;
 
 static const char *out_dir = ".";
-static uint32_t dump_frames[256]; static int dump_done[256]; static int ndump;
-typedef struct { uint32_t frame; char path[512]; int done; } png_req_t;
-static png_req_t pngs[64]; static int npng;
+static uint32_t dump_frames[256]; static int dump_done[256]; static int dump_count;
+typedef struct { uint32_t frame; char path[512]; int done; } png_request_t;
+static png_request_t pngs[64]; static int png_count;
 static uint32_t stop_frame;          /* 0 = none */
 static int run_to_end;
 static int quiet;
-static uint32_t warned_csr[64]; static int nwarned;
+static uint32_t warned_csr[64]; static int warned_csr_count;
 static int exit_requested; static int exit_code;
 
 static inline uint64_t model_cycles(void)
 {
-    return (n_instr * cpi_milli) / 1000u + (n_imiss + n_dmiss) * (uint64_t)miss_penalty;
+    return (instruction_count * cpi_milli) / 1000u + (imiss_count + dmiss_count) * (uint64_t)miss_penalty;
 }
 
 /* ---- MMIO ----------------------------------------------------------------------------------- */
 static void warn_csr_once(uint32_t addr, int write)
 {
     int i;
-    for (i = 0; i < nwarned; i++) if (warned_csr[i] == addr) return;
-    if (nwarned < 64) warned_csr[nwarned++] = addr;
+    for (i = 0; i < warned_csr_count; i++) if (warned_csr[i] == addr) return;
+    if (warned_csr_count < 64) warned_csr[warned_csr_count++] = addr;
     fprintf(stderr, "rv32sim: warning: first %s of unmodelled CSR 0x%08" PRIx32 " at pc=0x%08" PRIx32 " (reads 0, writes ignored)\n",
             write ? "write" : "read", addr, pc);
 }
@@ -133,9 +133,9 @@ static void write_file(const char *path, const void *d, size_t n)
 static int all_dumps_done(void)
 {
     int i;
-    if (ndump + npng == 0) return 0;
-    for (i = 0; i < ndump; i++) if (!dump_done[i]) return 0;
-    for (i = 0; i < npng; i++) if (!pngs[i].done) return 0;
+    if (dump_count + png_count == 0) return 0;
+    for (i = 0; i < dump_count; i++) if (!dump_done[i]) return 0;
+    for (i = 0; i < png_count; i++) if (!pngs[i].done) return 0;
     return 1;
 }
 
@@ -148,56 +148,56 @@ static inline const uint8_t *ram_ptr(uint32_t addr, uint32_t len)
 
 static void on_frame(uint32_t n)
 {
-    uint32_t mb_magic = 0, idx_addr = 0, pal_addr = 0, gametic = 0;
-    const uint8_t *mb = ram_ptr(MAILBOX_ADDR, 16);
+    uint32_t info_magic = 0, index_addr = 0, palette_addr = 0, gametic = 0;
+    const uint8_t *frame_info = ram_ptr(FRAME_INFO_ADDR, 16);
     int i;
-    if (mb) {
-        memcpy(&mb_magic, mb, 4); memcpy(&idx_addr, mb + 4, 4);
-        memcpy(&pal_addr, mb + 8, 4); memcpy(&gametic, mb + 12, 4);
+    if (frame_info) {
+        memcpy(&info_magic, frame_info, 4); memcpy(&index_addr, frame_info + 4, 4);
+        memcpy(&palette_addr, frame_info + 8, 4); memcpy(&gametic, frame_info + 12, 4);
     }
     frame_no = n;
-    if (nframes == capframes) {
-        capframes = capframes ? capframes * 2 : 8192;
-        frames = (frame_rec_t *)realloc(frames, capframes * sizeof(frame_rec_t));
+    if (frame_count == frame_capacity) {
+        frame_capacity = frame_capacity ? frame_capacity * 2 : 8192;
+        frames = (frame_record_t *)realloc(frames, frame_capacity * sizeof(frame_record_t));
     }
-    frames[nframes].frame = n;
-    frames[nframes].gametic = (mb_magic == MAILBOX_MAGIC) ? gametic : 0;
-    frames[nframes].instr = n_instr - last_instr;
-    frames[nframes].loads = n_load - last_load;
-    frames[nframes].stores = n_store - last_store;
-    frames[nframes].branches = n_branch - last_branch;
-    frames[nframes].imiss = n_imiss - last_imiss;
-    frames[nframes].dmiss = n_dmiss - last_dmiss;
-    nframes++;
-    last_instr = n_instr; last_load = n_load; last_store = n_store; last_branch = n_branch;
-    last_imiss = n_imiss; last_dmiss = n_dmiss;
+    frames[frame_count].frame = n;
+    frames[frame_count].gametic = (info_magic == FRAME_INFO_MAGIC) ? gametic : 0;
+    frames[frame_count].instr = instruction_count - last_instr;
+    frames[frame_count].loads = load_count - last_load;
+    frames[frame_count].stores = store_count - last_store;
+    frames[frame_count].branches = branch_count - last_branch;
+    frames[frame_count].imiss = imiss_count - last_imiss;
+    frames[frame_count].dmiss = dmiss_count - last_dmiss;
+    frame_count++;
+    last_instr = instruction_count; last_load = load_count; last_store = store_count; last_branch = branch_count;
+    last_imiss = imiss_count; last_dmiss = dmiss_count;
 
-    for (i = 0; i < ndump; i++) {
+    for (i = 0; i < dump_count; i++) {
         if (!dump_done[i] && dump_frames[i] == n) {
             char p[600];
-            const uint8_t *idx = ram_ptr(idx_addr, DE10_SRC_W * DE10_SRC_H);
-            const uint8_t *pal = ram_ptr(pal_addr, 768);
-            if (mb_magic != MAILBOX_MAGIC || !idx || !pal) {
-                fprintf(stderr, "rv32sim: frame %u: mailbox invalid, cannot dump index buffer\n", n); exit(4);
+            const uint8_t *index_frame = ram_ptr(index_addr, DE10_SOURCE_WIDTH * DE10_SOURCE_HEIGHT);
+            const uint8_t *palette = ram_ptr(palette_addr, 768);
+            if (info_magic != FRAME_INFO_MAGIC || !index_frame || !palette) {
+                fprintf(stderr, "rv32sim: frame %u: frame info invalid, cannot dump index buffer\n", n); exit(4);
             }
             snprintf(p, sizeof p, "%s/frame_%u.idx", out_dir, n);
-            write_file(p, idx, DE10_SRC_W * DE10_SRC_H);
+            write_file(p, index_frame, DE10_SOURCE_WIDTH * DE10_SOURCE_HEIGHT);
             snprintf(p, sizeof p, "%s/frame_%u.pal", out_dir, n);
-            write_file(p, pal, 768);
+            write_file(p, palette, 768);
             dump_done[i] = 1;
         }
     }
-    for (i = 0; i < npng; i++) {
+    for (i = 0; i < png_count; i++) {
         if (!pngs[i].done && pngs[i].frame == n) {
-            static uint8_t rgb[DE10_FB_W * DE10_FB_H * 3];
-            const uint8_t *fb = ram_ptr((uint32_t)FB_BASE, DE10_FB_W * DE10_FB_H * 2);
+            static uint8_t rgb[DE10_SCREEN_WIDTH * DE10_SCREEN_HEIGHT * 3];
+            const uint8_t *fb = ram_ptr((uint32_t)FB_BASE, DE10_SCREEN_WIDTH * DE10_SCREEN_HEIGHT * 2);
             int k;
             if (!fb) { fprintf(stderr, "rv32sim: fb_base outside RAM\n"); exit(4); }
-            for (k = 0; k < DE10_FB_W * DE10_FB_H; k++) {
-                uint16_t px = (uint16_t)(fb[2 * k] | (fb[2 * k + 1] << 8));
-                de10_rgb565_to_rgb8(px, &rgb[3 * k], &rgb[3 * k + 1], &rgb[3 * k + 2]);
+            for (k = 0; k < DE10_SCREEN_WIDTH * DE10_SCREEN_HEIGHT; k++) {
+                uint16_t x_pos = (uint16_t)(fb[2 * k] | (fb[2 * k + 1] << 8));
+                de10_rgb565_to_rgb8(x_pos, &rgb[3 * k], &rgb[3 * k + 1], &rgb[3 * k + 2]);
             }
-            if (!stbi_write_png(pngs[i].path, DE10_FB_W, DE10_FB_H, 3, rgb, DE10_FB_W * 3)) {
+            if (!stbi_write_png(pngs[i].path, DE10_SCREEN_WIDTH, DE10_SCREEN_HEIGHT, 3, rgb, DE10_SCREEN_WIDTH * 3)) {
                 fprintf(stderr, "rv32sim: cannot write %s\n", pngs[i].path); exit(1);
             }
             pngs[i].done = 1;
@@ -210,13 +210,13 @@ static void on_frame(uint32_t n)
 static uint32_t mmio_read(uint32_t addr)
 {
     uint32_t a = addr & ~3u;
-    n_mmio++;
+    mmio_count++;
     if (a == REG_CTRL_SCRATCH) return scratch;
     if (a == REG_CTRL_RESET || a == REG_CTRL_BUSERR) return 0;
     if (a == REG_UART_TXFULL) return 0;
     if (a == REG_UART_RXEMPTY || a == REG_UART_TXEMPTY) return 1;
-    if (a == REG_T0_HI) return (uint32_t)(t0_latched >> 32);
-    if (a == REG_T0_LO) return (uint32_t)t0_latched;
+    if (a == REG_T0_HI) return (uint32_t)(latched_uptime >> 32);
+    if (a == REG_T0_LO) return (uint32_t)latched_uptime;
     warn_csr_once(a, 0);
     return 0;
 }
@@ -224,7 +224,7 @@ static uint32_t mmio_read(uint32_t addr)
 static void mmio_write(uint32_t addr, uint32_t v)
 {
     uint32_t a = addr & ~3u;
-    n_mmio++;
+    mmio_count++;
     if (a == REG_CTRL_SCRATCH) {
         scratch = v;
         if ((v & 0xFFFFFF00u) == EXIT_BASE) { exit_requested = 1; exit_code = (int)(v & 0xffu); }
@@ -232,7 +232,7 @@ static void mmio_write(uint32_t addr, uint32_t v)
         return;
     }
     if (a == REG_UART_RXTX) { putchar((int)(v & 0xffu)); return; }
-    if (a == REG_T0_LATCH) { if (v & 1u) t0_latched = model_cycles(); return; }
+    if (a == REG_T0_LATCH) { if (v & 1u) latched_uptime = model_cycles(); return; }
     if (a == REG_CTRL_RESET) return;
     warn_csr_once(a, 1);
 }
@@ -241,14 +241,14 @@ static void mmio_write(uint32_t addr, uint32_t v)
 static void bad_access(uint32_t addr, const char *what)
 {
     fprintf(stderr, "rv32sim: %s of unmapped address 0x%08" PRIx32 " at pc=0x%08" PRIx32 " (instr %" PRIu64 ")\n",
-            what, addr, pc, n_instr);
+            what, addr, pc, instruction_count);
     exit(3);
 }
 
 static inline void note_misaligned(uint32_t addr, uint32_t size)
 {
     if (addr & (size - 1u)) {
-        if (n_misaligned++ == 0)
+        if (misaligned_count++ == 0)
             fprintf(stderr, "rv32sim: warning: first misaligned access 0x%08" PRIx32 " (size %u) at pc=0x%08" PRIx32
                     " (VexRiscv without misaligned support would trap)\n", addr, size, pc);
     }
@@ -258,10 +258,10 @@ static inline uint32_t load_mem(uint32_t addr, uint32_t size, int is_signed)
 {
     uint32_t off = addr - RAM_BASE;
     uint32_t v;
-    n_load++;
+    load_count++;
     note_misaligned(addr, size);
     if (off < RAM_SIZE - 3u) {
-        if (cache_access(&dcache, addr, 1)) n_dmiss++;
+        if (cache_access(&dcache, addr, 1)) dmiss_count++;
         if (size == 4) { memcpy(&v, ram + off, 4); return v; }
         if (size == 2) { uint16_t h; memcpy(&h, ram + off, 2); return is_signed ? (uint32_t)(int32_t)(int16_t)h : h; }
         { uint8_t b = ram[off]; return is_signed ? (uint32_t)(int32_t)(int8_t)b : b; }
@@ -280,10 +280,10 @@ static inline uint32_t load_mem(uint32_t addr, uint32_t size, int is_signed)
 static inline void store_mem(uint32_t addr, uint32_t size, uint32_t v)
 {
     uint32_t off = addr - RAM_BASE;
-    n_store++;
+    store_count++;
     note_misaligned(addr, size);
     if (off < RAM_SIZE - 3u) {
-        if (cache_access(&dcache, addr, store_alloc)) { n_dstore_miss++; if (store_alloc) n_dmiss++; }
+        if (cache_access(&dcache, addr, store_alloc)) { dstore_miss_count++; if (store_alloc) dmiss_count++; }
         if (size == 4) memcpy(ram + off, &v, 4);
         else if (size == 2) { uint16_t h = (uint16_t)v; memcpy(ram + off, &h, 2); }
         else ram[off] = (uint8_t)v;
@@ -301,8 +301,8 @@ static uint32_t csr_read(uint32_t csr)
     case 0xC80: case 0xB80: return (uint32_t)(model_cycles() >> 32);
     case 0xC01: return (uint32_t)(model_cycles());
     case 0xC81: return (uint32_t)(model_cycles() >> 32);
-    case 0xC02: case 0xB02: return (uint32_t)n_instr;
-    case 0xC82: case 0xB82: return (uint32_t)(n_instr >> 32);
+    case 0xC02: case 0xB02: return (uint32_t)instruction_count;
+    case 0xC82: case 0xB82: return (uint32_t)(instruction_count >> 32);
     case 0xF14: return 0;   /* mhartid */
     default: return 0;
     }
@@ -314,37 +314,37 @@ static int64_t max_instr = -1;
 static void run(void)
 {
     uint32_t last_iline = 0xFFFFFFFFu;
-    const uint32_t ishift = icache.line_shift;
+    const uint32_t line_shift = icache.line_shift;
     for (;;) {
-        uint32_t ins, opcode, rd, f3, rs1, rs2, f7, nextpc, v, a, b;
+        uint32_t instruction, opcode, rd, f3, rs1, rs2, f7, next_pc, v, a, b;
         uint32_t off = pc - RAM_BASE;
         if (off >= RAM_SIZE || (pc & 3u)) {
-            fprintf(stderr, "rv32sim: bad fetch at pc=0x%08" PRIx32 " (instr %" PRIu64 ")\n", pc, n_instr);
+            fprintf(stderr, "rv32sim: bad fetch at pc=0x%08" PRIx32 " (instr %" PRIu64 ")\n", pc, instruction_count);
             exit(3);
         }
-        if ((pc >> ishift) != last_iline) {
-            last_iline = pc >> ishift;
-            if (cache_access(&icache, pc, 1)) n_imiss++;
+        if ((pc >> line_shift) != last_iline) {
+            last_iline = pc >> line_shift;
+            if (cache_access(&icache, pc, 1)) imiss_count++;
         }
-        memcpy(&ins, ram + off, 4);
-        n_instr++;
-        opcode = ins & 0x7f;
-        rd = (ins >> 7) & 31; f3 = (ins >> 12) & 7; rs1 = (ins >> 15) & 31; rs2 = (ins >> 20) & 31; f7 = ins >> 25;
-        nextpc = pc + 4;
+        memcpy(&instruction, ram + off, 4);
+        instruction_count++;
+        opcode = instruction & 0x7f;
+        rd = (instruction >> 7) & 31; f3 = (instruction >> 12) & 7; rs1 = (instruction >> 15) & 31; rs2 = (instruction >> 20) & 31; f7 = instruction >> 25;
+        next_pc = pc + 4;
         switch (opcode) {
-        case 0x37: x[rd] = ins & 0xfffff000u; break;                         /* LUI */
-        case 0x17: x[rd] = pc + (ins & 0xfffff000u); break;                  /* AUIPC */
+        case 0x37: x[rd] = instruction & 0xfffff000u; break;                         /* LUI */
+        case 0x17: x[rd] = pc + (instruction & 0xfffff000u); break;                  /* AUIPC */
         case 0x6f: {                                                          /* JAL */
-            uint32_t imm = ((ins >> 31) ? 0xfff00000u : 0) | (ins & 0xff000u) | ((ins >> 9) & 0x800u) | ((ins >> 20) & 0x7feu);
-            x[rd] = pc + 4; nextpc = pc + imm; n_jump++;
+            uint32_t imm = ((instruction >> 31) ? 0xfff00000u : 0) | (instruction & 0xff000u) | ((instruction >> 9) & 0x800u) | ((instruction >> 20) & 0x7feu);
+            x[rd] = pc + 4; next_pc = pc + imm; jump_count++;
             break; }
         case 0x67: {                                                          /* JALR */
-            uint32_t imm = (uint32_t)((int32_t)ins >> 20);
+            uint32_t imm = (uint32_t)((int32_t)instruction >> 20);
             uint32_t t = (x[rs1] + imm) & ~1u;
-            x[rd] = pc + 4; nextpc = t; n_jump++;
+            x[rd] = pc + 4; next_pc = t; jump_count++;
             break; }
         case 0x63: {                                                          /* BRANCH */
-            uint32_t imm = ((ins >> 31) ? 0xfffff000u : 0) | ((ins << 4) & 0x800u) | ((ins >> 20) & 0x7e0u) | ((ins >> 7) & 0x1eu);
+            uint32_t imm = ((instruction >> 31) ? 0xfffff000u : 0) | ((instruction << 4) & 0x800u) | ((instruction >> 20) & 0x7e0u) | ((instruction >> 7) & 0x1eu);
             int take;
             a = x[rs1]; b = x[rs2];
             switch (f3) {
@@ -356,11 +356,11 @@ static void run(void)
             case 7: take = a >= b; break;
             default: goto illegal;
             }
-            n_branch++;
-            if (take) { nextpc = pc + imm; n_taken++; }
+            branch_count++;
+            if (take) { next_pc = pc + imm; taken_branch_count++; }
             break; }
         case 0x03: {                                                          /* LOAD */
-            uint32_t addr = x[rs1] + (uint32_t)((int32_t)ins >> 20);
+            uint32_t addr = x[rs1] + (uint32_t)((int32_t)instruction >> 20);
             switch (f3) {
             case 0: v = load_mem(addr, 1, 1); break;
             case 1: v = load_mem(addr, 2, 1); break;
@@ -372,7 +372,7 @@ static void run(void)
             x[rd] = v;
             break; }
         case 0x23: {                                                          /* STORE */
-            uint32_t imm = (uint32_t)((int32_t)(ins & 0xfe000000u) >> 20) | ((ins >> 7) & 0x1fu);
+            uint32_t imm = (uint32_t)((int32_t)(instruction & 0xfe000000u) >> 20) | ((instruction >> 7) & 0x1fu);
             uint32_t addr = x[rs1] + imm;
             switch (f3) {
             case 0: store_mem(addr, 1, x[rs2]); break;
@@ -382,7 +382,7 @@ static void run(void)
             }
             break; }
         case 0x13: {                                                          /* OP-IMM */
-            uint32_t imm = (uint32_t)((int32_t)ins >> 20);
+            uint32_t imm = (uint32_t)((int32_t)instruction >> 20);
             a = x[rs1];
             switch (f3) {
             case 0: v = a + imm; break;
@@ -404,22 +404,22 @@ static void run(void)
             a = x[rs1]; b = x[rs2];
             if (f7 == 1) {                                                    /* M extension */
                 switch (f3) {
-                case 0: v = a * b; n_mul++; break;
-                case 1: v = (uint32_t)(((int64_t)(int32_t)a * (int64_t)(int32_t)b) >> 32); n_mul++; break;
-                case 2: v = (uint32_t)(((int64_t)(int32_t)a * (int64_t)b) >> 32); n_mul++; break;
-                case 3: v = (uint32_t)(((uint64_t)a * (uint64_t)b) >> 32); n_mul++; break;
-                case 4: n_div++;
+                case 0: v = a * b; mul_count++; break;
+                case 1: v = (uint32_t)(((int64_t)(int32_t)a * (int64_t)(int32_t)b) >> 32); mul_count++; break;
+                case 2: v = (uint32_t)(((int64_t)(int32_t)a * (int64_t)b) >> 32); mul_count++; break;
+                case 3: v = (uint32_t)(((uint64_t)a * (uint64_t)b) >> 32); mul_count++; break;
+                case 4: div_count++;
                     if (b == 0) v = 0xffffffffu;
                     else if (a == 0x80000000u && b == 0xffffffffu) v = a;
                     else v = (uint32_t)((int32_t)a / (int32_t)b);
                     break;
-                case 5: n_div++; v = b ? a / b : 0xffffffffu; break;
-                case 6: n_div++;
+                case 5: div_count++; v = b ? a / b : 0xffffffffu; break;
+                case 6: div_count++;
                     if (b == 0) v = a;
                     else if (a == 0x80000000u && b == 0xffffffffu) v = 0;
                     else v = (uint32_t)((int32_t)a % (int32_t)b);
                     break;
-                default: n_div++; v = b ? a % b : a; break;
+                default: div_count++; v = b ? a % b : a; break;
                 }
             } else if (f7 == 0 || f7 == 0x20) {
                 switch (f3) {
@@ -437,7 +437,7 @@ static void run(void)
             break; }
         case 0x0f: break;                                                     /* FENCE / FENCE.I */
         case 0x73: {                                                          /* SYSTEM / Zicsr */
-            uint32_t csr = ins >> 20;
+            uint32_t csr = instruction >> 20;
             if (f3 == 0) goto illegal;                                        /* ecall / ebreak / mret: unsupported */
             {
                 uint32_t src = (f3 & 4) ? rs1 : x[rs1];
@@ -449,13 +449,13 @@ static void run(void)
         default:
         illegal:
             fprintf(stderr, "rv32sim: illegal/unsupported instruction 0x%08" PRIx32 " at pc=0x%08" PRIx32 " (instr %" PRIu64 ")\n",
-                    ins, pc, n_instr);
+                    instruction, pc, instruction_count);
             exit(3);
         }
         x[0] = 0;
-        pc = nextpc;
+        pc = next_pc;
         if (exit_requested) return;
-        if (max_instr >= 0 && (int64_t)n_instr >= max_instr) { exit_code = 5; fprintf(stderr, "rv32sim: --max-instr reached\n"); return; }
+        if (max_instr >= 0 && (int64_t)instruction_count >= max_instr) { exit_code = 5; fprintf(stderr, "rv32sim: --max-instr reached\n"); return; }
     }
 }
 
@@ -503,14 +503,14 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--clk-hz") && i + 1 < argc) sys_clk_hz = (uint32_t)strtoul(argv[++i], NULL, 0);
         else if (!strcmp(a, "--dump-index") && i + 1 < argc) {
             char *s = strdup(argv[++i]), *tok = strtok(s, ",");
-            while (tok && ndump < 256) { dump_frames[ndump++] = (uint32_t)strtoul(tok, NULL, 10); tok = strtok(NULL, ","); }
+            while (tok && dump_count < 256) { dump_frames[dump_count++] = (uint32_t)strtoul(tok, NULL, 10); tok = strtok(NULL, ","); }
             free(s);
         } else if (!strcmp(a, "--png") && i + 1 < argc) {
             const char *spec = argv[++i], *colon = strchr(spec, ':');
-            if (!colon || npng >= 64) { usage(); return 1; }
-            pngs[npng].frame = (uint32_t)strtoul(spec, NULL, 10);
-            snprintf(pngs[npng].path, sizeof pngs[npng].path, "%s", colon + 1);
-            npng++;
+            if (!colon || png_count >= 64) { usage(); return 1; }
+            pngs[png_count].frame = (uint32_t)strtoul(spec, NULL, 10);
+            snprintf(pngs[png_count].path, sizeof pngs[png_count].path, "%s", colon + 1);
+            png_count++;
         } else if (!strcmp(a, "--out-dir") && i + 1 < argc) out_dir = argv[++i];
         else if (!strcmp(a, "--run-to-end")) run_to_end = 1;
         else if (!strcmp(a, "--stop-frame") && i + 1 < argc) stop_frame = (uint32_t)strtoul(argv[++i], NULL, 10);
@@ -554,14 +554,14 @@ int main(int argc, char **argv)
             FILE *o = so[k];
             if (!o) continue;
             fprintf(o, "exit_code=%d\n", exit_code);
-            fprintf(o, "frames=%zu\n", nframes);
-            fprintf(o, "instructions=%" PRIu64 "\n", n_instr);
-            fprintf(o, "loads=%" PRIu64 "\nstores=%" PRIu64 "\nbranches=%" PRIu64 "\nbranches_taken=%" PRIu64 "\n", n_load, n_store, n_branch, n_taken);
-            fprintf(o, "jumps=%" PRIu64 "\nmul=%" PRIu64 "\ndiv=%" PRIu64 "\nmmio_accesses=%" PRIu64 "\nmisaligned=%" PRIu64 "\n", n_jump, n_mul, n_div, n_mmio, n_misaligned);
+            fprintf(o, "frames=%zu\n", frame_count);
+            fprintf(o, "instructions=%" PRIu64 "\n", instruction_count);
+            fprintf(o, "loads=%" PRIu64 "\nstores=%" PRIu64 "\nbranches=%" PRIu64 "\nbranches_taken=%" PRIu64 "\n", load_count, store_count, branch_count, taken_branch_count);
+            fprintf(o, "jumps=%" PRIu64 "\nmul=%" PRIu64 "\ndiv=%" PRIu64 "\nmmio_accesses=%" PRIu64 "\nmisaligned=%" PRIu64 "\n", jump_count, mul_count, div_count, mmio_count, misaligned_count);
             fprintf(o, "icache_bytes=%u\ndcache_bytes=%u\nline_bytes=%u\nstore_alloc=%d\n", icb, dcb, line, store_alloc);
-            fprintf(o, "icache_miss=%" PRIu64 "\ndcache_load_miss=%" PRIu64 "\ndcache_store_miss=%" PRIu64 "\n", n_imiss, n_dmiss, n_dstore_miss);
+            fprintf(o, "icache_miss=%" PRIu64 "\ndcache_load_miss=%" PRIu64 "\ndcache_store_miss=%" PRIu64 "\n", imiss_count, dmiss_count, dstore_miss_count);
             fprintf(o, "cpi_base=%.3f\nmiss_penalty=%u\nmodel_cycles=%" PRIu64 "\nmodel_seconds_at_clk=%.4f\nclk_hz=%u\n", cpi_base, miss_penalty, cyc, sim_sec, sys_clk_hz);
-            fprintf(o, "host_seconds=%.3f\nhost_mips=%.1f\n", secs, secs > 0 ? (double)n_instr / secs / 1e6 : 0.0);
+            fprintf(o, "host_seconds=%.3f\nhost_mips=%.1f\n", secs, secs > 0 ? (double)instruction_count / secs / 1e6 : 0.0);
             if (o == so[1]) fclose(o);
         }
     }
@@ -570,7 +570,7 @@ int main(int argc, char **argv)
         size_t k;
         if (!c) { fprintf(stderr, "rv32sim: cannot write %s\n", csv_path); return 1; }
         fprintf(c, "frame,gametic,instr,loads,stores,branches,imiss,dmiss\n");
-        for (k = 0; k < nframes; k++)
+        for (k = 0; k < frame_count; k++)
             fprintf(c, "%u,%u,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
                     frames[k].frame, frames[k].gametic, frames[k].instr, frames[k].loads, frames[k].stores,
                     frames[k].branches, frames[k].imiss, frames[k].dmiss);

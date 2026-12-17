@@ -39,30 +39,30 @@
 #define MAX_PNGS   64
 
 typedef struct { uint32_t frame; int pressed; unsigned char key; } key_event_t;
-typedef struct { uint32_t frame; char path[512]; int done; } png_req_t;
+typedef struct { uint32_t frame; char path[512]; int done; } png_request_t;
 
 static key_event_t g_keys[MAX_KEYS];
-static int g_nkeys, g_keypos;
+static int g_key_event_count, g_next_key_event;
 static uint32_t g_dump_frames[MAX_DUMPS];
 static int g_dump_done[MAX_DUMPS];
-static int g_ndumps;
-static png_req_t g_pngs[MAX_PNGS];
-static int g_npngs;
+static int g_dump_count;
+static png_request_t g_png_requests[MAX_PNGS];
+static int g_png_count;
 static const char *g_outdir = ".";
 static uint32_t g_maxframes;           /* 0 = unlimited */
-static uint32_t g_frame;               /* DG_DrawFrame calls completed */
-static de10_clock_t g_clock;           /* deterministic clock (shared formula, de10_time.h) */
-static uint32_t g_stall;               /* consecutive idle sleeps without a frame (hang guard) */
+static uint32_t g_frames_drawn;               /* DG_DrawFrame calls completed */
+static de10_clock_t g_fixed_clock;           /* deterministic clock (shared formula, de10_time.h) */
+static uint32_t g_sleeps_without_frame;               /* consecutive idle sleeps without a frame (hang guard) */
 
-static uint16_t g_fb[DE10_FB_W * DE10_FB_H];
-static uint8_t  g_pal[768];
+static uint16_t g_screen[DE10_SCREEN_WIDTH * DE10_SCREEN_HEIGHT];
+static uint8_t  g_palette[768];
 
 /* ---- timing ---------------------------------------------------------------------- */
 
 uint32_t DG_GetTicksMs(void)
 {
 #if defined(DE10_DETERMINISTIC) && DE10_DETERMINISTIC
-    return de10_clock_ms(&g_clock);
+    return de10_clock_ms(&g_fixed_clock);
 #else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -74,8 +74,8 @@ void DG_SleepMs(uint32_t ms)
 {
 #if defined(DE10_DETERMINISTIC) && DE10_DETERMINISTIC
     (void)ms;
-    de10_clock_on_sleep(&g_clock);
-    if (++g_stall > 1000000u) {
+    de10_clock_on_sleep(&g_fixed_clock);
+    if (++g_sleeps_without_frame > 1000000u) {
         fprintf(stderr, "pc_main: deterministic clock stalled (1e6 sleeps without a frame)\n");
         exit(2);
     }
@@ -94,10 +94,10 @@ void DG_SetWindowTitle(const char *title) { (void)title; }
 
 int DG_GetKey(int *pressed, unsigned char *key)
 {
-    if (g_keypos < g_nkeys && g_keys[g_keypos].frame <= g_frame) {
-        *pressed = g_keys[g_keypos].pressed;
-        *key = g_keys[g_keypos].key;
-        g_keypos++;
+    if (g_next_key_event < g_key_event_count && g_keys[g_next_key_event].frame <= g_frames_drawn) {
+        *pressed = g_keys[g_next_key_event].pressed;
+        *key = g_keys[g_next_key_event].key;
+        g_next_key_event++;
         return 1;
     }
     return 0;
@@ -126,12 +126,12 @@ static void load_keys(const char *path)
                 fprintf(stderr, "pc_main: %s:%d: action must be down|up\n", path, lineno); exit(1);
             }
             if (!k) { fprintf(stderr, "pc_main: %s:%d: unknown key %s\n", path, lineno, name); exit(1); }
-            if (g_nkeys >= MAX_KEYS) { fprintf(stderr, "pc_main: too many key events\n"); exit(1); }
-            if (g_nkeys && fr < g_keys[g_nkeys - 1].frame) {
+            if (g_key_event_count >= MAX_KEYS) { fprintf(stderr, "pc_main: too many key events\n"); exit(1); }
+            if (g_key_event_count && fr < g_keys[g_key_event_count - 1].frame) {
                 fprintf(stderr, "pc_main: %s:%d: frames must be non-decreasing\n", path, lineno); exit(1);
             }
-            g_keys[g_nkeys].frame = fr; g_keys[g_nkeys].pressed = down; g_keys[g_nkeys].key = k;
-            g_nkeys++;
+            g_keys[g_key_event_count].frame = fr; g_keys[g_key_event_count].pressed = down; g_keys[g_key_event_count].key = k;
+            g_key_event_count++;
         }
     }
     fclose(f);
@@ -150,52 +150,52 @@ static void write_file(const char *path, const void *data, size_t n)
 
 static void write_png(const char *path)
 {
-    static uint8_t rgb[DE10_FB_W * DE10_FB_H * 3];
+    static uint8_t rgb[DE10_SCREEN_WIDTH * DE10_SCREEN_HEIGHT * 3];
     int i;
-    for (i = 0; i < DE10_FB_W * DE10_FB_H; i++)
-        de10_rgb565_to_rgb8(g_fb[i], &rgb[i * 3], &rgb[i * 3 + 1], &rgb[i * 3 + 2]);
-    if (!stbi_write_png(path, DE10_FB_W, DE10_FB_H, 3, rgb, DE10_FB_W * 3)) {
+    for (i = 0; i < DE10_SCREEN_WIDTH * DE10_SCREEN_HEIGHT; i++)
+        de10_rgb565_to_rgb8(g_screen[i], &rgb[i * 3], &rgb[i * 3 + 1], &rgb[i * 3 + 2]);
+    if (!stbi_write_png(path, DE10_SCREEN_WIDTH, DE10_SCREEN_HEIGHT, 3, rgb, DE10_SCREEN_WIDTH * 3)) {
         fprintf(stderr, "pc_main: cannot write %s\n", path); exit(1);
     }
-    printf("pc_main: frame %u -> %s\n", (unsigned)g_frame, path);
+    printf("pc_main: frame %u -> %s\n", (unsigned)g_frames_drawn, path);
 }
 
 static int all_done(void)
 {
     int i;
-    if (g_ndumps + g_npngs == 0) return 0;
-    for (i = 0; i < g_ndumps; i++) if (!g_dump_done[i]) return 0;
-    for (i = 0; i < g_npngs; i++) if (!g_pngs[i].done) return 0;
+    if (g_dump_count + g_png_count == 0) return 0;
+    for (i = 0; i < g_dump_count; i++) if (!g_dump_done[i]) return 0;
+    for (i = 0; i < g_png_count; i++) if (!g_png_requests[i].done) return 0;
     return 1;
 }
 
 void DG_DrawFrame(void)
 {
     int i;
-    g_frame++;
-    de10_clock_on_frame(&g_clock);
-    g_stall = 0;
+    g_frames_drawn++;
+    de10_clock_on_frame(&g_fixed_clock);
+    g_sleeps_without_frame = 0;
 
-    de10_palette_from_doom(colors, g_pal);
-    de10_video_render((const uint8_t *)DG_ScreenBuffer, g_pal, g_fb);
+    de10_palette_from_doom(colors, g_palette);
+    de10_video_render((const uint8_t *)DG_ScreenBuffer, g_palette, g_screen);
 
-    for (i = 0; i < g_ndumps; i++) {
-        if (!g_dump_done[i] && g_dump_frames[i] == g_frame) {
+    for (i = 0; i < g_dump_count; i++) {
+        if (!g_dump_done[i] && g_dump_frames[i] == g_frames_drawn) {
             char p[600];
-            snprintf(p, sizeof p, "%s/frame_%u.idx", g_outdir, (unsigned)g_frame);
-            write_file(p, DG_ScreenBuffer, DE10_SRC_W * DE10_SRC_H);
-            snprintf(p, sizeof p, "%s/frame_%u.pal", g_outdir, (unsigned)g_frame);
-            write_file(p, g_pal, sizeof g_pal);
+            snprintf(p, sizeof p, "%s/frame_%u.idx", g_outdir, (unsigned)g_frames_drawn);
+            write_file(p, DG_ScreenBuffer, DE10_SOURCE_WIDTH * DE10_SOURCE_HEIGHT);
+            snprintf(p, sizeof p, "%s/frame_%u.pal", g_outdir, (unsigned)g_frames_drawn);
+            write_file(p, g_palette, sizeof g_palette);
             g_dump_done[i] = 1;
         }
     }
-    for (i = 0; i < g_npngs; i++) {
-        if (!g_pngs[i].done && g_pngs[i].frame == g_frame) {
-            write_png(g_pngs[i].path);
-            g_pngs[i].done = 1;
+    for (i = 0; i < g_png_count; i++) {
+        if (!g_png_requests[i].done && g_png_requests[i].frame == g_frames_drawn) {
+            write_png(g_png_requests[i].path);
+            g_png_requests[i].done = 1;
         }
     }
-    if (all_done() || (g_maxframes && g_frame >= g_maxframes)) {
+    if (all_done() || (g_maxframes && g_frames_drawn >= g_maxframes)) {
         fflush(stdout);
         exit(0);
     }
@@ -214,7 +214,7 @@ void __wrap_I_Error(char *error, ...)
     vsnprintf(buf, sizeof buf, error, ap);
     va_end(ap);
     if (strncmp(buf, "timed ", 6) == 0) {
-        printf("TIMEDEMO RESULT: %s (frames drawn: %u)\n", buf, (unsigned)g_frame);
+        printf("TIMEDEMO RESULT: %s (frames drawn: %u)\n", buf, (unsigned)g_frames_drawn);
         fflush(stdout);
         exit(0);
     }
@@ -227,16 +227,16 @@ static void add_dump_list(char *list)
 {
     char *tok = strtok(list, ",");
     while (tok) {
-        if (g_ndumps >= MAX_DUMPS) { fprintf(stderr, "pc_main: too many --dump-index\n"); exit(1); }
-        g_dump_frames[g_ndumps++] = (uint32_t)strtoul(tok, NULL, 10);
+        if (g_dump_count >= MAX_DUMPS) { fprintf(stderr, "pc_main: too many --dump-index\n"); exit(1); }
+        g_dump_frames[g_dump_count++] = (uint32_t)strtoul(tok, NULL, 10);
         tok = strtok(NULL, ",");
     }
 }
 
 int main(int argc, char **argv)
 {
-    char **dargv = (char **)malloc(sizeof(char *) * (size_t)(argc + 1));
-    int dargc = 0, i;
+    char **doom_argv = (char **)malloc(sizeof(char *) * (size_t)(argc + 1));
+    int doom_argc = 0, i;
 
     for (i = 0; i < argc; i++) {
         const char *a = argv[i];
@@ -248,18 +248,18 @@ int main(int argc, char **argv)
         } else if (i > 0 && !strcmp(a, "--png") && i + 1 < argc) {
             const char *spec = argv[++i];
             const char *colon = strchr(spec, ':');
-            if (!colon || g_npngs >= MAX_PNGS) { fprintf(stderr, "pc_main: --png N:PATH\n"); return 1; }
-            g_pngs[g_npngs].frame = (uint32_t)strtoul(spec, NULL, 10);
-            snprintf(g_pngs[g_npngs].path, sizeof g_pngs[g_npngs].path, "%s", colon + 1);
-            g_npngs++;
+            if (!colon || g_png_count >= MAX_PNGS) { fprintf(stderr, "pc_main: --png N:PATH\n"); return 1; }
+            g_png_requests[g_png_count].frame = (uint32_t)strtoul(spec, NULL, 10);
+            snprintf(g_png_requests[g_png_count].path, sizeof g_png_requests[g_png_count].path, "%s", colon + 1);
+            g_png_count++;
         } else if (i > 0 && !strcmp(a, "--out-dir") && i + 1 < argc) g_outdir = argv[++i];
         else if (i > 0 && !strcmp(a, "--frames") && i + 1 < argc) g_maxframes = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (i > 0 && !strcmp(a, "--window")) fprintf(stderr, "pc_main: --window not implemented, running headless\n");
-        else dargv[dargc++] = argv[i];
+        else doom_argv[doom_argc++] = argv[i];
     }
-    dargv[dargc] = NULL;
+    doom_argv[doom_argc] = NULL;
 
-    doomgeneric_Create(dargc, dargv);
+    doomgeneric_Create(doom_argc, doom_argv);
     for (;;) doomgeneric_Tick();
     return 0;
 }
