@@ -1,0 +1,33 @@
+{
+  "main_ram": {
+    "base": "0x40000000",
+    "size": "0x04000000"
+  },
+  "fw_base": "0x40000000",
+  "wad_base": "0x43000000",
+  "wad_max": "0x00800000",
+  "fb_base": "0x43800000",
+  "heap_base": "0x40400000",
+  "l2_flush_base": "0x42ffc000",
+  "l2_flush_size": "0x00004000",
+  "heap_end": "0x42ffc000",
+  "csr": {
+    "uart": "0xf0002000",
+    "timer0": "0xf0001800",
+    "ctrl_scratch": "0xf0000004",
+    "video_framebuffer": "0xf0002800"
+  },
+  "csr_regs": {
+    "ctrl_reset": "0xf0000000",
+    "ctrl_scratch": "0xf0000004",
+    "ctrl_bus_errors": "0xf0000008",
+    "uart_rxtx": "0xf0002000",
+    "uart_txfull": "0xf0002004",
+    "uart_rxempty": "0xf0002008",
+    "uart_txempty": "0xf0002018",
+    "timer0_uptime_latch": "0xf0001820",
+    "timer0_uptime_cycles_hi": "0xf0001824",
+    "timer0_uptime_cycles_lo": "0xf0001828"
+  },
+  "csr_source": "LiteX csr.json of the SoC build (hw/soc.py); refreshed by tools/gen_memmap.py --csr-json"
+}
